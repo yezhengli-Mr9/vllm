@@ -1233,8 +1233,10 @@ def rejection_sample(
     draft_logits_stride_1 = 0
     draft_vocab_size = vocab_size
     if has_draft_logits := draft_logits is not None:
-        draft_vocab_size = draft_logits.size(-1)
-        assert draft_vocab_size <= vocab_size
+        # A padded draft head can be wider than the target logits (e.g. a
+        # target that trims to its unpadded vocabulary). Ids past the target
+        # vocabulary can never be accepted, so ignore those draft columns.
+        draft_vocab_size = min(draft_logits.size(-1), vocab_size)
         draft_logits_stride_0 = draft_logits.stride(0)
         draft_logits_stride_1 = draft_logits.stride(1)
 

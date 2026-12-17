@@ -1998,6 +1998,52 @@ def test_narrow_draft_logits_match_padding_across_vocab_blocks(
     )
 
 
+@pytest.mark.parametrize("verification", ["standard", "block", "watermarked"])
+@pytest.mark.parametrize("rejected_step", [0, 1, 2])
+def test_wide_draft_logits_ignore_columns_past_target_vocab(
+    verification: str, rejected_step: int
+):
+    """A padded draft head wider than the target logits (#75376) samples as if
+    trimmed to the target vocabulary, even when the padding is finite."""
+    num_trials, num_steps, vocab_size, draft_vocab_size = 4, 3, 8190, 8201
+    draft_ids = torch.tensor([0, vocab_size - 2, 1], device=DEVICE)
+    draft_logits = torch.full(
+        (num_steps, draft_vocab_size), float("-inf"), device=DEVICE
+    )
+    draft_logits[torch.arange(num_steps, device=DEVICE), draft_ids] = 0.0
+    target_logits = torch.cat((draft_logits, draft_logits[:1]))[:, :vocab_size].clone()
+    target_logits[rejected_step] = float("-inf")
+    target_logits[rejected_step, -1] = 0.0
+    draft_logits[:, vocab_size:] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits[0], draft_logits[0, :vocab_size], num_steps, 1.0, num_trials
+    )
+    inputs["target_logits"] = target_logits.repeat(num_trials, 1)
+    inputs["draft_sampled"].view(num_trials, num_steps + 1)[:, 1:] = draft_ids
+    kwargs: dict = dict(num_speculative_steps=num_steps)
+    sample = _rejection_sample
+    if verification == "watermarked":
+        sample = _watermarked_rejection_sample
+        kwargs.update(
+            contexts=torch.arange(
+                num_trials * (num_steps + 1) * 2, device=DEVICE, dtype=torch.int64
+            ).view(-1, 2),
+            watermarking=torch.ones(num_trials, device=DEVICE, dtype=torch.bool),
+            watermarker=GumbelWatermarker(key=42, context_width=2),
+        )
+    else:
+        kwargs["use_block_verification"] = verification == "block"
+    outputs = []
+    for logits in (draft_logits[:, :vocab_size].contiguous(), draft_logits):
+        inputs["draft_logits"] = logits.repeat(num_trials, 1, 1)
+        outputs.append(sample(**inputs, **kwargs))
+    (sampled, counts), (wide, wide_counts) = outputs
+    assert torch.equal(counts, wide_counts)
+    assert (counts == rejected_step + 1).all()
+    assert torch.equal(sampled[:, : rejected_step + 1], wide[:, : rejected_step + 1])
+    assert (wide[:, rejected_step] == vocab_size - 1).all()
+
+
 def _position_owned_rows(
     slots: torch.Tensor, num_shards: int, shard_idx: int, max_num_reqs: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
